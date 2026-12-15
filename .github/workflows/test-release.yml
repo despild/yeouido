@@ -15,9 +15,9 @@ permissions:
 
 jobs:
   smoke:
-    name: ${{ matrix.game }} on ${{ matrix.os }}
+    name: ${{ matrix.game }} / ${{ matrix.suffix }}
     if: github.repository == 'despild/yeouido'
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner || matrix.os }}
     timeout-minutes: 12
     strategy:
       fail-fast: false
@@ -31,6 +31,14 @@ jobs:
             suffix: Ubuntu-x86_64.tar.gz
           - os: macos-latest
             suffix: macOS.zip
+          - game: Yeouido
+            os: android
+            runner: ubuntu-latest
+            suffix: Android.apk
+          - game: Yeouido-Apocalypse
+            os: android
+            runner: ubuntu-latest
+            suffix: Android.apk
     env:
       GAME: ${{ matrix.game }}
       ASSET: ${{ matrix.game }}-${{ matrix.suffix }}
@@ -86,7 +94,31 @@ jobs:
               raise SystemExit("Missing, duplicate or mismatched checksum for " + asset)
           print(asset, "SHA-256 verified", digest.hexdigest())
 
+      - name: Verify APK signature, package ID, orientation and assets
+        if: matrix.suffix == 'Android.apk'
+        shell: python -u {0}
+        run: |
+          import os, subprocess, zipfile
+          from pathlib import Path
+          sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools"
+          tools = sorted(p for p in sdk.iterdir() if (p / "apksigner").exists() and "-" not in p.name)[-1]
+          asset = os.environ["ASSET"]
+          fps = os.environ["GAME"].endswith("Apocalypse")
+          expected = "com.muskull.yeouido" + (".apocalypse" if fps else "")
+          subprocess.run([tools / "apksigner", "verify", "--verbose", asset], check=True)
+          info = subprocess.check_output([tools / "aapt2", "dump", "badging", asset], text=True)
+          if "package: name='" + expected + "'" not in info or "android.hardware.screen.landscape" not in info:
+              raise SystemExit("Unexpected package or orientation")
+          with zipfile.ZipFile(asset) as z:
+              required = ["assets/ground.bin", "assets/world.json", "assets/yeouido.bin", "assets/project.binary",
+                          "lib/arm64-v8a/libgodot_android.so", "lib/x86_64/libgodot_android.so",
+                          "assets/mobile_fps.gdc" if fps else "assets/mobile_walk.gdc"]
+              if z.testzip() or not all(f in z.namelist() for f in required):
+                  raise SystemExit("APK damaged or incomplete")
+          print("Android package verified", expected)
+
       - name: Run the packaged game and require all checks to pass
+        if: matrix.suffix != 'Android.apk'
         shell: python -u {0}
         timeout-minutes: 7
         run: |
