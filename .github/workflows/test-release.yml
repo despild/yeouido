@@ -1,0 +1,139 @@
+name: Test published game builds
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to retest
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: ${{ matrix.game }} on ${{ matrix.os }}
+    if: github.repository == 'despild/yeouido'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        game: [Yeouido, Yeouido-Apocalypse]
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        include:
+          - os: windows-latest
+            python: python
+            suffix: Windows.zip
+          - os: ubuntu-latest
+            python: python3
+            suffix: Ubuntu-x86_64.tar.gz
+          - os: macos-latest
+            python: python3
+            suffix: macOS.zip
+    env:
+      GAME: ${{ matrix.game }}
+      ASSET: ${{ matrix.game }}-${{ matrix.suffix }}
+      PYTHONUTF8: "1"
+    steps:
+      - name: Fetch published assets and verify SHA-256
+        shell: ${{ matrix.python }} -u {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
+          from urllib.parse import quote
+
+          # Use the event as data. Never insert a tag into executable source.
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+          published = os.environ["GITHUB_EVENT_NAME"] == "release"
+          tag = event["release"]["tag_name"] if published else event["inputs"]["tag"]
+          if not tag or tag in (".", ".."):
+              raise SystemExit("A published release tag is required")
+          api = ["gh", "api", "--hostname", "github.com"]
+          base = "repos/despild/yeouido/releases"
+          release = json.loads(subprocess.check_output(api + [base + "/tags/" + quote(tag, safe="")]))
+          if release["draft"] or not release["published_at"] or release["tag_name"] != tag:
+              raise SystemExit("The tag does not identify a published release")
+          if published and release["id"] != event["release"]["id"]:
+              raise SystemExit("The release changed after publication")
+
+          asset = os.environ["ASSET"]
+          for filename in ("SHA256SUMS.txt", asset):
+              matches = [a for a in release["assets"] if a["name"] == filename and a["state"] == "uploaded"]
+              if len(matches) != 1:
+                  raise SystemExit("Missing or ambiguous published asset: " + filename)
+              endpoint = base + "/assets/" + str(int(matches[0]["id"]))
+              with open(filename, "xb") as out:
+                  subprocess.run(api + ["-H", "Accept: application/octet-stream", endpoint],
+                                 stdout=out, check=True)
+              if Path(filename).stat().st_size != matches[0]["size"]:
+                  raise SystemExit("Incomplete download: " + filename)
+
+          lines = Path("SHA256SUMS.txt").read_text(encoding="utf-8-sig").splitlines()
+          pattern = re.compile(r"([a-fA-F0-9]{64})\s+\*?(?:\./)?" + re.escape(asset))
+          hashes = [m.group(1).lower() for line in lines if (m := pattern.fullmatch(line.strip()))]
+          digest = hashlib.sha256()
+          with open(asset, "rb") as src:
+              for block in iter(lambda: src.read(1024 * 1024), b""):
+                  digest.update(block)
+          if hashes != [digest.hexdigest()]:
+              raise SystemExit("Missing, duplicate or mismatched checksum for " + asset)
+          print(asset, "SHA-256 verified", digest.hexdigest())
+
+      - name: Run the packaged game and require all checks to pass
+        shell: ${{ matrix.python }} -u {0}
+        timeout-minutes: 7
+        run: |
+          import os, plistlib, re, subprocess, sys, tarfile, unicodedata, zipfile
+          from pathlib import Path
+
+          game = os.environ["GAME"]
+          asset = Path(os.environ["ASSET"]).resolve()
+          root = Path("unpacked").resolve()
+          root.mkdir()
+          if sys.platform == "win32":
+              with zipfile.ZipFile(asset) as archive:
+                  archive.extractall(root)
+              exe = root / game / (game + ".exe")
+          elif sys.platform == "darwin":
+              # Let the native extractor retain the bundle's executable mode.
+              subprocess.run(["/usr/bin/ditto", "-x", "-k", asset, root], check=True)
+              plists = [p for p in root.rglob("*.app/Contents/Info.plist")
+                        if "__MACOSX" not in p.parts and p.is_file()]
+              if len(plists) != 1:
+                  raise SystemExit(f"Expected one application bundle, found {len(plists)}")
+              info = plists[0]
+              binary = plistlib.loads(info.read_bytes())["CFBundleExecutable"]
+              if not binary or binary in (".", "..") or Path(binary).name != binary:
+                  raise SystemExit("Invalid macOS executable name")
+              # Korean filenames may be decomposed on the destination filesystem.
+              names = [p for p in (info.parent / "MacOS").iterdir()
+                       if unicodedata.normalize("NFC", p.name) == unicodedata.normalize("NFC", binary)]
+              if len(names) != 1:
+                  raise SystemExit("CFBundleExecutable does not identify exactly one file")
+              exe = names[0]
+          else:
+              with tarfile.open(asset, "r:gz") as archive:
+                  archive.extractall(root, filter="data")
+              exe = root / game / (game + ".x86_64")
+          if not exe.is_file() or root not in exe.resolve().parents or not os.access(exe, os.X_OK):
+              raise SystemExit("Missing or non-executable game binary")
+
+          log = Path("godot-smoke.log").resolve()
+          cmd = [exe, "--headless", "--fixed-fps", "60", "--quit-after", "24500",
+                 "--log-file", log, "--", "--verify"]
+          try:
+              result = subprocess.run(cmd, cwd=exe.parent, timeout=300,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+          except subprocess.TimeoutExpired:
+              raise SystemExit("Game verification timed out after 300 seconds")
+          if result.returncode != 0:
+              raise SystemExit(f"Game exited with code {result.returncode}")
+          if not log.is_file() or not re.search(r"\bCHECKS DONE 0\b", log.read_text(encoding="utf-8", errors="replace")):
+              raise SystemExit("Game log did not confirm CHECKS DONE 0")
+          print("Native headless smoke test passed: CHECKS DONE 0")
