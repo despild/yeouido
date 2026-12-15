@@ -26,21 +26,22 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
         include:
           - os: windows-latest
-            python: python
             suffix: Windows.zip
           - os: ubuntu-latest
-            python: python3
             suffix: Ubuntu-x86_64.tar.gz
           - os: macos-latest
-            python: python3
             suffix: macOS.zip
     env:
       GAME: ${{ matrix.game }}
       ASSET: ${{ matrix.game }}-${{ matrix.suffix }}
       PYTHONUTF8: "1"
     steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
       - name: Fetch published assets and verify SHA-256
-        shell: ${{ matrix.python }} -u {0}
+        shell: python -u {0}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -86,7 +87,7 @@ jobs:
           print(asset, "SHA-256 verified", digest.hexdigest())
 
       - name: Run the packaged game and require all checks to pass
-        shell: ${{ matrix.python }} -u {0}
+        shell: python -u {0}
         timeout-minutes: 7
         run: |
           import os, plistlib, re, subprocess, sys, tarfile, unicodedata, zipfile
